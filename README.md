@@ -7,17 +7,18 @@ their target by DM.
 
 ## Run
 
-The toolchain comes from zink's dev shell, and zink is expected at `../zink`.
-
 ```sh
-export NEARAI_API_KEY=...
+export NEARAI_API_KEY=...      # or NEARAI_API_KEY_FILE=/path/to/file-holding-the-key
 export NEARAI_MODEL=...        # any id from https://cloud-api.near.ai/v1/models with tool calling
-nix develop ../zink -c cargo run --release -- \
+nix run . -- \
   --data ./data \
   --relay '<endpoint-id>@<ip:port>#<relay-url>' \
   --admin <your-device-key-hex> \
   --info 'Budget 300 kr. Utdelning på julafton.'
 ```
+
+`nix develop` gives a shell with cargo, clippy and rustfmt. zink is a git
+dependency pinned in `Cargo.toml`.
 
 - `--relay` is only needed on the first run; the profile is remembered in `--data`.
 - On start it prints its `ZINK:` record and a QR code. That is what people scan to add it.

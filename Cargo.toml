@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-zink-client = { path = "../zink/crates/zink-client" }
-zink-protocol = { path = "../zink/crates/zink-protocol" }
+# Pinned so the repo builds on its own (nix, CI). To hack on both at once,
+# point these at a checkout: `path = "../zink/crates/zink-client"`.
+zink-client = { git = "https://github.com/netrome/zink", rev = "d9a9c2c217ac579a153a3a7a55b9ab26bb181448" }
+zink-protocol = { git = "https://github.com/netrome/zink", rev = "d9a9c2c217ac579a153a3a7a55b9ab26bb181448" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# rustls with the ring provider (installed in main): iroh already brings ring,
+# and this keeps aws-lc and its C build out of the tree.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.9"

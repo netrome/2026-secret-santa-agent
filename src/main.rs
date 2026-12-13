@@ -5,7 +5,7 @@
 //! ```text
 //! secret-santa --data <dir> [--relay <relay> ...] [--name <profile-name>]
 //!              [--admin <pubkey-hex>] [--info <text>] [--avatar <image>]
-//! env: NEARAI_API_KEY, NEARAI_MODEL, [NEARAI_BASE_URL]
+//! env: NEARAI_API_KEY | NEARAI_API_KEY_FILE, NEARAI_MODEL, [NEARAI_BASE_URL]
 //! ```
 
 mod handler;
@@ -41,7 +41,7 @@ const USAGE: &str = "usage:
   --avatar  image to set as the profile avatar
 
 environment:
-  NEARAI_API_KEY   required
+  NEARAI_API_KEY   required, unless NEARAI_API_KEY_FILE names a file holding it
   NEARAI_MODEL     required; must support tool calling
   NEARAI_BASE_URL  default https://cloud-api.near.ai/v1";
 
@@ -64,7 +64,11 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // No colour codes in the journal when run as a service.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+    // reqwest is built without a TLS provider of its own; see Cargo.toml.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -84,7 +88,7 @@ async fn run() -> Result<(), String> {
     };
     let llm = Llm::new(
         &env("NEARAI_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string()),
-        env("NEARAI_API_KEY")?,
+        api_key(&env)?,
         env("NEARAI_MODEL")?,
     )?;
 
@@ -143,6 +147,18 @@ async fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The key from `NEARAI_API_KEY`, or from the file `NEARAI_API_KEY_FILE`
+/// names (how a systemd credential or an agenix secret is handed over).
+fn api_key(env: &impl Fn(&str) -> Result<String, String>) -> Result<String, String> {
+    match env("NEARAI_API_KEY_FILE") {
+        Ok(path) => {
+            let key = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+            Ok(key.trim().to_string())
+        }
+        Err(_) => env("NEARAI_API_KEY"),
+    }
 }
 
 struct Bot {
@@ -271,6 +287,7 @@ async fn open_client(config: &Config) -> Result<(Client, String), String> {
     let mut client = client;
     if stored_name.as_deref() != Some(name.as_str()) || stored_relays != relays {
         client.set_profile(&name, &relays).await?;
+        tracing::info!(name, ?relays, "profile updated");
         // The endpoint homes to the profile's relays at open; reopen so a
         // changed profile takes effect.
         client.close().await;
