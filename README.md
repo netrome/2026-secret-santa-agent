@@ -1,0 +1,57 @@
+# Secret santa 2026: Operation Julklapp
+
+A [zink](../zink) chat bot that coordinates the family's secret santa. It plays
+a secret-agent handler ("Agent Lussekatt", in Swedish). Family members add it
+as a contact and join by chatting; the organizer runs the draw; everyone gets
+their target by DM.
+
+## Run
+
+The toolchain comes from zink's dev shell, and zink is expected at `../zink`.
+
+```sh
+export NEARAI_API_KEY=...
+export NEARAI_MODEL=...        # any id from https://cloud-api.near.ai/v1/models with tool calling
+nix develop ../zink -c cargo run --release -- \
+  --data ./data \
+  --relay '<endpoint-id>@<ip:port>#<relay-url>' \
+  --admin <your-device-key-hex> \
+  --info 'Budget 300 kr. Utdelning på julafton.'
+```
+
+- `--relay` is only needed on the first run; the profile is remembered in `--data`.
+- On start it prints its `ZINK:` record and a QR code. That is what people scan to add it.
+- `--admin`: send the bot `/id` from your own device to get your key, then restart with it.
+- `--name` changes the profile and character name, `--avatar <image>` sets a profile picture.
+
+## Using it
+
+Everyone chats with the bot in a DM. It asks for their real first name and
+registers them. Until the draw they can change name or leave by asking.
+
+Commands (plain code, not the LLM):
+
+| Command   | Who   | What |
+|-----------|-------|------|
+| `/id`     | anyone | Replies with your device key. |
+| `/lista`  | admin | Who has joined. |
+| `/dra`    | admin | Shows the roster and asks for confirmation. |
+| `/dra ja` | admin | Runs the draw and sends everyone their target. Once only. |
+
+The draw shuffles everyone who joined and gives each person the next one in
+the list. After it, joining and leaving are closed, and anyone can ask the bot
+to repeat their own target.
+
+## State
+
+`data/state.json` holds everything: who joined, the assignments, and recent
+chat turns per person. It is plain text, so reading it spoils the surprise.
+To start over, stop the bot and delete it. `data/agent.key` and
+`data/agent.key.state/` are the bot's zink identity and store; keep them, or
+everyone has to add the bot again.
+
+## Limits
+
+- One device per person: someone who writes from a second device is a second person to the bot.
+- Replies always go to the sender alone, so adding the bot to a group chat gets you a DM back.
+- If the bot can't learn a sender's relay, it deposits the reply on its own home relay.

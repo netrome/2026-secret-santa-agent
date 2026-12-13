@@ -1,0 +1,333 @@
+//! Secret santa coordinator: a zink chat bot with a secret-agent handler
+//! persona. Family members add it as a contact and join by chatting; the
+//! organizer runs the draw with `/dra`; everyone gets their target by DM.
+//!
+//! ```text
+//! secret-santa --data <dir> [--relay <relay> ...] [--name <profile-name>]
+//!              [--admin <pubkey-hex>] [--info <text>] [--avatar <image>]
+//! env: NEARAI_API_KEY, NEARAI_MODEL, [NEARAI_BASE_URL]
+//! ```
+
+mod handler;
+mod llm;
+mod state;
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use zink_client::{Client, Contact, Reachable, Received, SubjectAsk, hex, is_op_frame};
+use zink_protocol::PublicKey;
+
+use handler::Handler;
+use llm::Llm;
+use state::State;
+
+const USAGE: &str = "usage:
+  secret-santa --data <dir> [--relay <relay> ...] [--name <profile-name>]
+               [--admin <pubkey-hex>] [--info <text>] [--avatar <image>]
+
+  --data    where the bot's zink key, zink state and state.json live
+  --relay   home relay spec as printed by zink-relay
+            (<endpoint-id>@<ip:port>#<relay-url>); needed on the first run,
+            remembered after
+  --name    zink profile name and the character's name (default: Agent Lussekatt)
+  --admin   device key allowed to run /lista and /dra (send the bot /id to
+            learn yours)
+  --info    extra facts for the character to know: budget, date, ...
+  --avatar  image to set as the profile avatar
+
+environment:
+  NEARAI_API_KEY   required
+  NEARAI_MODEL     required; must support tool calling
+  NEARAI_BASE_URL  default https://cloud-api.near.ai/v1";
+
+const DEFAULT_NAME: &str = "Agent Lussekatt";
+const DEFAULT_BASE_URL: &str = "https://cloud-api.near.ai/v1";
+
+struct Config {
+    data: String,
+    relays: Vec<String>,
+    name: Option<String>,
+    admin: Option<String>,
+    info: Option<String>,
+    avatar: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,secret_santa=info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let config = parse_args(std::env::args().skip(1))?;
+    let env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or(format!("{name} is not set\n{USAGE}"))
+    };
+    let llm = Llm::new(
+        &env("NEARAI_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string()),
+        env("NEARAI_API_KEY")?,
+        env("NEARAI_MODEL")?,
+    )?;
+
+    std::fs::create_dir_all(&config.data).map_err(|e| format!("{}: {e}", config.data))?;
+    let state_path = Path::new(&config.data).join("state.json");
+    let state = State::load(&state_path)?;
+
+    let (client, persona) = open_client(&config).await?;
+    let client = Arc::new(client);
+    let relays = client.home_relays().await;
+    if let Err(error) = client.register_at_home_relays().await {
+        tracing::warn!(%error, "relay registration failed; will retry on subscribe");
+    }
+    print_invite(&client).await?;
+
+    // Both arrival paths feed one queue; one worker answers in order.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<Received>>();
+    {
+        let (tx, healer) = (tx.clone(), client.clone());
+        client.on_direct_delivery(move |messages| {
+            let (tx, healer) = (tx.clone(), healer.clone());
+            tokio::spawn(async move {
+                healer.after_direct(&messages).await;
+                let _ = tx.send(messages);
+            });
+        });
+    }
+    for relay in relays.clone() {
+        let (tx, client) = (tx.clone(), client.clone());
+        tokio::spawn(async move {
+            client
+                .subscribe(&relay, |messages| {
+                    let _ = tx.send(messages);
+                })
+                .await;
+        });
+    }
+    match client.await_reachable(Duration::from_secs(15)).await {
+        Reachable::ByKey => tracing::info!("online: reachable by key"),
+        other => tracing::warn!(?other, "not dialable by key; mailboxes still work"),
+    }
+
+    let mut bot = Bot {
+        handler: Handler::new(state, state_path, llm, persona, config.admin, config.info),
+        me: client.public_key(),
+        client,
+        fallback_relays: relays,
+        asked: HashSet::new(),
+        seen: HashSet::new(),
+    };
+    // A draw whose messages didn't all go out before a restart.
+    bot.send_briefings().await;
+    while let Some(batch) = rx.recv().await {
+        for message in batch {
+            bot.on_message(message).await;
+        }
+    }
+    Ok(())
+}
+
+struct Bot {
+    handler: Handler,
+    client: Arc<Client>,
+    me: PublicKey,
+    /// Where to deposit for someone whose own relays can't be learned.
+    fallback_relays: Vec<String>,
+    /// Keys already asked for their record this run.
+    asked: HashSet<PublicKey>,
+    /// Envelope ids already handled (the same message can arrive twice).
+    seen: HashSet<[u8; 32]>,
+}
+
+impl Bot {
+    async fn on_message(&mut self, message: Received) {
+        let sender = message.envelope.core.sender;
+        if sender == self.me || !self.seen.insert(message.envelope.id().0) {
+            return;
+        }
+        let Ok(body) = &message.body else {
+            return;
+        };
+        if is_op_frame(body) {
+            return;
+        }
+        let text = String::from_utf8_lossy(body);
+        if text.trim().is_empty() {
+            return;
+        }
+        let from = hex::encode(&sender.0);
+        tracing::info!(from = &from[..8], "message");
+        let reply = self.handler.handle(&from, &text).await;
+        if let Err(error) = self.send(sender, &reply).await {
+            tracing::error!(to = &from[..8], %error, "reply not sent");
+        }
+        self.send_briefings().await;
+    }
+
+    /// Send every mission message the draw still owes.
+    async fn send_briefings(&mut self) {
+        for key in self.handler.state.unbriefed() {
+            let Ok(bytes) = hex::parse32(&key) else {
+                tracing::error!(key, "state holds a malformed key");
+                continue;
+            };
+            let Some(text) = self.handler.briefing(&key).await else {
+                continue;
+            };
+            match self.send(PublicKey(bytes), &text).await {
+                Ok(()) => {
+                    self.handler.mark_briefed(&key, &text);
+                    tracing::info!(to = &key[..8], "briefing sent");
+                }
+                Err(error) => {
+                    tracing::error!(to = &key[..8], %error, "briefing not sent; retried on restart")
+                }
+            }
+        }
+    }
+
+    /// DM `to` alone — always sealed to that one key, whatever conversation
+    /// they wrote in. `Ok` once the message is in zink's outbox: delivery
+    /// that fails now is retried by zink.
+    async fn send(&mut self, to: PublicKey, text: &str) -> Result<(), String> {
+        let contact = Contact {
+            keys: vec![to],
+            relays: self.route_to(to).await,
+        };
+        let staged = self
+            .client
+            .stage_send(&[contact], text.as_bytes().to_vec(), vec![])
+            .await?;
+        if let Err(error) = self.client.deliver(&staged).await {
+            tracing::warn!(%error, "delivery failed; queued in the outbox");
+        }
+        Ok(())
+    }
+
+    /// Mailbox relays for a key. People write to the bot without the bot
+    /// holding their record, so: what zink already knows, else ask them for
+    /// their record (once per run), else assume they share our relay.
+    async fn route_to(&mut self, key: PublicKey) -> Vec<String> {
+        if self.client.relay_resolution(key).await.is_none() && self.asked.insert(key) {
+            let outcome = self.client.ask_subject(key).await;
+            tracing::info!(
+                key = &hex::encode(&key.0)[..8],
+                answered = matches!(outcome, SubjectAsk::Answered),
+                "asked sender for their record"
+            );
+        }
+        match self.client.relay_resolution(key).await {
+            Some(resolution) if !resolution.relays.is_empty() => resolution
+                .relays
+                .into_iter()
+                .map(|entry| entry.mailbox)
+                .collect(),
+            _ => self.fallback_relays.clone(),
+        }
+    }
+}
+
+/// Open the zink client, creating the key and profile on first run. Returns
+/// it with the profile name in effect.
+async fn open_client(config: &Config) -> Result<(Client, String), String> {
+    let key_path = Path::new(&config.data)
+        .join("agent.key")
+        .to_string_lossy()
+        .into_owned();
+    let client = Client::open_or_create(&key_path).await?;
+    let stored_name = client.profile_name().await;
+    let stored_relays = client.home_relay_specs().await;
+    let name = config
+        .name
+        .clone()
+        .or(stored_name.clone())
+        .unwrap_or_else(|| DEFAULT_NAME.to_string());
+    let relays = if config.relays.is_empty() {
+        stored_relays.clone()
+    } else {
+        config.relays.clone()
+    };
+    if relays.is_empty() {
+        return Err(format!("no home relay yet: pass --relay\n{USAGE}"));
+    }
+    let mut client = client;
+    if stored_name.as_deref() != Some(name.as_str()) || stored_relays != relays {
+        client.set_profile(&name, &relays).await?;
+        // The endpoint homes to the profile's relays at open; reopen so a
+        // changed profile takes effect.
+        client.close().await;
+        client = Client::open(&key_path).await?;
+    }
+    if let Some(path) = &config.avatar {
+        let image = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+        client.set_avatar(image).await?;
+    }
+    Ok((client, name))
+}
+
+/// Print what the family scans or pastes to add the bot.
+async fn print_invite(client: &Client) -> Result<(), String> {
+    let payload = client.my_record().await?.to_qr_string();
+    println!("bot key: {}", hex::encode(&client.public_key().0));
+    println!("{payload}");
+    if let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) {
+        println!(
+            "{}",
+            code.render::<qrcode::render::unicode::Dense1x2>().build()
+        );
+    }
+    Ok(())
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
+    let mut config = Config {
+        data: String::new(),
+        relays: Vec::new(),
+        name: None,
+        admin: None,
+        info: None,
+        avatar: None,
+    };
+    let mut args = args;
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or(format!("missing value for {flag}\n{USAGE}"))
+        };
+        match flag.as_str() {
+            "--data" => config.data = value()?,
+            "--relay" => config.relays.push(value()?),
+            "--name" => config.name = Some(value()?),
+            "--admin" => {
+                let key = value()?.to_lowercase();
+                hex::parse32(&key).map_err(|_| "--admin: expected a 64-char hex key")?;
+                config.admin = Some(key);
+            }
+            "--info" => config.info = Some(value()?),
+            "--avatar" => config.avatar = Some(value()?),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    if config.data.is_empty() {
+        return Err(format!("missing --data\n{USAGE}"));
+    }
+    Ok(config)
+}
