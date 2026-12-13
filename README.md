@@ -43,6 +43,21 @@ The draw shuffles everyone who joined and gives each person the next one in
 the list. After it, joining and leaving are closed, and anyone can ask the bot
 to repeat their own target.
 
+### Greetings
+
+After the draw, anyone who is in can ask the bot to pass a message to their
+target ("fråga vad hen önskar sig") or to their own secret santa (to answer).
+The bot rewords it in its own voice and delivers it as a DM.
+
+- It sends nothing without a yes. It first says what it will pass on and to
+  whom, and only the person's very next message can confirm it. Code enforces
+  this, not the prompt: a send without a proposal from the previous turn fails.
+- A message to a target is refused if it contains the sender's name. Everything
+  else that could give the sender away (shared memories, "your brother") is up
+  to the prompt and the sender.
+- Who gives to whom is looked up in code. The recipient's conversation never
+  contains the sender's identity.
+
 ## State
 
 `data/state.json` holds everything: who joined, the assignments, and recent

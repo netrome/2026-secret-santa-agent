@@ -28,6 +28,27 @@ pub struct Agent {
     /// Whether their mission message has been handed to zink for delivery.
     pub briefed: bool,
     pub history: Vec<Turn>,
+    /// A greeting the handler has proposed to pass on and the person has
+    /// not yet said yes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Greeting>,
+}
+
+/// A message one person sends another through the handler.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Greeting {
+    pub to: Recipient,
+    /// The handler's own wording of it.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recipient {
+    /// The person the sender gives to. Must not learn who the sender is.
+    Target,
+    /// Whoever gives to the sender. The sender does not know who that is.
+    Santa,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +134,19 @@ impl State {
     /// The name of the person `key` gives to, once drawn.
     pub fn target_name_of(&self, key: &str) -> Option<&str> {
         self.name_of(self.agents.get(key)?.target.as_deref()?)
+    }
+
+    /// Key of the person `key` gives to, once drawn.
+    pub fn target_of(&self, key: &str) -> Option<&str> {
+        self.agents.get(key)?.target.as_deref()
+    }
+
+    /// Key of the person who gives to `key`, once drawn.
+    pub fn santa_of(&self, key: &str) -> Option<&str> {
+        self.agents
+            .iter()
+            .find(|(_, agent)| agent.target.as_deref() == Some(key))
+            .map(|(santa, _)| santa.as_str())
     }
 
     /// Names of everyone who has joined, sorted.
@@ -220,6 +254,9 @@ mod tests {
         assert_eq!(state.join("late", "Cia"), Err(JoinError::Closed));
         assert_eq!(state.leave("key0"), Err(JoinError::Closed));
         assert_eq!(state.target_name_of("key0"), Some("Bo"));
+        assert_eq!(state.target_of("key0"), Some("key1"));
+        assert_eq!(state.santa_of("key0"), Some("key1"));
+        assert_eq!(state.santa_of("late"), None);
     }
 
     #[test]

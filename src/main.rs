@@ -195,6 +195,21 @@ impl Bot {
         if let Err(error) = self.send(sender, &reply).await {
             tracing::error!(to = &from[..8], %error, "reply not sent");
         }
+        for outgoing in self.handler.take_outbox() {
+            let Ok(bytes) = hex::parse32(&outgoing.to) else {
+                tracing::error!(key = outgoing.to, "state holds a malformed key");
+                continue;
+            };
+            match self.send(PublicKey(bytes), &outgoing.text).await {
+                Ok(()) => {
+                    self.handler.mark_relayed(&outgoing);
+                    tracing::info!(to = &outgoing.to[..8], "greeting passed on");
+                }
+                Err(error) => {
+                    tracing::error!(to = &outgoing.to[..8], %error, "greeting not sent")
+                }
+            }
+        }
         self.send_briefings().await;
     }
 
