@@ -35,6 +35,8 @@ pub struct Handler {
     admin: Option<String>,
     /// Free text from the organizer (budget, date…), given to the LLM.
     info: Option<String>,
+    /// Link that opens the zink web app with the bot ready to add.
+    invite: Option<String>,
     /// The greeting proposed in the previous turn of the conversation being
     /// handled: the only one this turn may send.
     confirmable: Option<Greeting>,
@@ -49,6 +51,7 @@ impl Handler {
         persona: String,
         admin: Option<String>,
         info: Option<String>,
+        invite: Option<String>,
     ) -> Self {
         Self {
             state,
@@ -57,6 +60,7 @@ impl Handler {
             persona,
             admin,
             info,
+            invite,
             confirmable: None,
             outbox: Vec::new(),
         }
@@ -127,6 +131,10 @@ impl Handler {
         let is_admin = self.admin.as_deref() == Some(from);
         match words.as_slice() {
             ["/id"] => Some(from.to_string()),
+            ["/inbjudan"] => Some(match &self.invite {
+                Some(link) => link.clone(),
+                None => "Ingen inbjudningslänk är inställd.".into(),
+            }),
             ["/lista"] | ["/dra", ..] if !is_admin => {
                 Some("Åtkomst nekad. Det kommandot kräver operationsledningens behörighet.".into())
             }

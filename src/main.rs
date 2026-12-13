@@ -5,6 +5,7 @@
 //! ```text
 //! secret-santa --data <dir> [--relay <relay> ...] [--name <profile-name>]
 //!              [--admin <pubkey-hex>] [--info <text>] [--avatar <image>]
+//!              [--web-app <url>]
 //! env: NEARAI_API_KEY | NEARAI_API_KEY_FILE, NEARAI_MODEL, [NEARAI_BASE_URL]
 //! ```
 
@@ -29,6 +30,7 @@ use state::State;
 const USAGE: &str = "usage:
   secret-santa --data <dir> [--relay <relay> ...] [--name <profile-name>]
                [--admin <pubkey-hex>] [--info <text>] [--avatar <image>]
+               [--web-app <url>]
 
   --data    where the bot's zink key, zink state and state.json live
   --relay   home relay spec as printed by zink-relay
@@ -39,6 +41,9 @@ const USAGE: &str = "usage:
             learn yours)
   --info    extra facts for the character to know: budget, date, ...
   --avatar  image to set as the profile avatar
+  --web-app address of a zink web app; the bot then prints an invite link
+            that opens it with the bot ready to add, and /inbjudan replies
+            with the link
 
 environment:
   NEARAI_API_KEY   required, unless NEARAI_API_KEY_FILE names a file holding it
@@ -55,6 +60,7 @@ struct Config {
     admin: Option<String>,
     info: Option<String>,
     avatar: Option<String>,
+    web_app: Option<String>,
 }
 
 #[tokio::main]
@@ -102,7 +108,7 @@ async fn run() -> Result<(), String> {
     if let Err(error) = client.register_at_home_relays().await {
         tracing::warn!(%error, "relay registration failed; will retry on subscribe");
     }
-    print_invite(&client).await?;
+    let invite = print_invite(&client, config.web_app.as_deref()).await?;
 
     // Both arrival paths feed one queue; one worker answers in order.
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<Received>>();
@@ -132,7 +138,15 @@ async fn run() -> Result<(), String> {
     }
 
     let mut bot = Bot {
-        handler: Handler::new(state, state_path, llm, persona, config.admin, config.info),
+        handler: Handler::new(
+            state,
+            state_path,
+            llm,
+            persona,
+            config.admin,
+            config.info,
+            invite,
+        ),
         me: client.public_key(),
         client,
         fallback_relays: relays,
@@ -316,17 +330,25 @@ async fn open_client(config: &Config) -> Result<(Client, String), String> {
 }
 
 /// Print what the family scans or pastes to add the bot.
-async fn print_invite(client: &Client) -> Result<(), String> {
+/// Print what people add the bot by. Returns the invite link, if a web app
+/// was named: the bot's code in the fragment of the app's address, which
+/// the app picks up on opening (zink's `app/ui/src/invite.rs`).
+async fn print_invite(client: &Client, web_app: Option<&str>) -> Result<Option<String>, String> {
     let payload = client.my_record().await?.to_qr_string();
     println!("bot key: {}", hex::encode(&client.public_key().0));
     println!("{payload}");
+    // The code is base32, so it needs no escaping in a fragment.
+    let link = web_app.map(|app| format!("{}/#{payload}", app.trim_end_matches('/')));
+    if let Some(link) = &link {
+        println!("invite link: {link}");
+    }
     if let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) {
         println!(
             "{}",
             code.render::<qrcode::render::unicode::Dense1x2>().build()
         );
     }
-    Ok(())
+    Ok(link)
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
@@ -337,6 +359,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
         admin: None,
         info: None,
         avatar: None,
+        web_app: None,
     };
     let mut args = args;
     while let Some(flag) = args.next() {
@@ -355,6 +378,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, String> {
             }
             "--info" => config.info = Some(value()?),
             "--avatar" => config.avatar = Some(value()?),
+            "--web-app" => config.web_app = Some(value()?),
             _ => return Err(USAGE.to_string()),
         }
     }

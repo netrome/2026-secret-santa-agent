@@ -23,6 +23,8 @@ dependency pinned in `Cargo.toml`.
 - `--relay` is only needed on the first run; the profile is remembered in `--data`.
 - On start it prints its `ZINK:` record and a QR code. That is what people scan to add it.
 - `--admin`: send the bot `/id` from your own device to get your key, then restart with it.
+- `--web-app https://…` names a zink web app. The bot then also prints an invite link
+  (`<web-app>/#ZINK:…`) that opens the app with the bot ready to add.
 - `--name` changes the profile and character name, `--avatar <image>` sets a profile picture.
 
 ## Using it
@@ -35,6 +37,7 @@ Commands (plain code, not the LLM):
 | Command   | Who   | What |
 |-----------|-------|------|
 | `/id`     | anyone | Replies with your device key. |
+| `/inbjudan` | anyone | Replies with the invite link (needs `--web-app`). |
 | `/lista`  | admin | Who has joined. |
 | `/dra`    | admin | Shows the roster and asks for confirmation. |
 | `/dra ja` | admin | Runs the draw and sends everyone their target. Once only. |
