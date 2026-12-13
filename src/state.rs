@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// How many chat turns per person are kept as LLM context.
 const HISTORY_TURNS: usize = 24;
 const MAX_NAME_CHARS: usize = 40;
+const MAX_NOTES: usize = 20;
+const MAX_NOTE_CHARS: usize = 200;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
@@ -32,6 +34,10 @@ pub struct Agent {
     /// not yet said yes to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Greeting>,
+    /// Their file: gift-relevant things they have told the handler (wishes,
+    /// dislikes, sizes). Shown to whoever gives to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// A message one person sends another through the handler.
@@ -196,6 +202,35 @@ impl State {
             .collect()
     }
 
+    pub fn notes_of(&self, key: &str) -> &[String] {
+        self.agents
+            .get(key)
+            .map(|agent| agent.notes.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Add a note to `key`'s file. `Err` says why not, for the LLM.
+    pub fn add_note(&mut self, key: &str, note: &str) -> Result<(), &'static str> {
+        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+        if note.is_empty() || note.chars().count() > MAX_NOTE_CHARS {
+            return Err("anteckningen saknas eller är för lång");
+        }
+        let notes = &mut self.agents.entry(key.to_string()).or_default().notes;
+        if notes.len() >= MAX_NOTES {
+            return Err("akten är full; stryk något först");
+        }
+        notes.push(note);
+        Ok(())
+    }
+
+    /// Remove note `number` (1-based, as listed) from `key`'s file.
+    pub fn remove_note(&mut self, key: &str, number: usize) -> Option<String> {
+        let notes = &mut self.agents.get_mut(key)?.notes;
+        (1..=notes.len())
+            .contains(&number)
+            .then(|| notes.remove(number - 1))
+    }
+
     pub fn push_turn(&mut self, key: &str, role: &str, text: &str) {
         let history = &mut self.agents.entry(key.to_string()).or_default().history;
         history.push(Turn {
@@ -257,6 +292,29 @@ mod tests {
         assert_eq!(state.target_of("key0"), Some("key1"));
         assert_eq!(state.santa_of("key0"), Some("key1"));
         assert_eq!(state.santa_of("late"), None);
+    }
+
+    #[test]
+    fn notes_are_kept_per_person() {
+        let mut state = joined(&["Anna", "Bo"]);
+        assert_eq!(
+            state.add_note("key0", "  ullstrumpor,\n storlek 43 "),
+            Ok(())
+        );
+        assert_eq!(state.add_note("key0", "inte choklad"), Ok(()));
+        assert!(state.add_note("key0", " ").is_err());
+        assert_eq!(
+            state.notes_of("key0"),
+            ["ullstrumpor, storlek 43", "inte choklad"]
+        );
+        assert!(state.notes_of("key1").is_empty());
+        assert_eq!(state.remove_note("key0", 3), None);
+        assert_eq!(state.remove_note("key0", 0), None);
+        assert_eq!(
+            state.remove_note("key0", 1).as_deref(),
+            Some("ullstrumpor, storlek 43")
+        );
+        assert_eq!(state.notes_of("key0"), ["inte choklad"]);
     }
 
     #[test]

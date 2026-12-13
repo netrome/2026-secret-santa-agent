@@ -43,6 +43,15 @@ The draw shuffles everyone who joined and gives each person the next one in
 the list. After it, joining and leaving are closed, and anyone can ask the bot
 to repeat their own target.
 
+### Files
+
+Everyone has a file with the bot: gift-relevant things they have said about
+themselves (wishes, dislikes, sizes). The bot adds to it when such things come
+up, tells the person it did, and lets them hear or remove entries. Their
+secret santa can ask the bot about it and gets hints in character, or the
+plain text on request. This works before the draw too. Nothing else from a
+chat is shared, and a file is only visible to its owner and their santa.
+
 ### Greetings
 
 After the draw, anyone who is in can ask the bot to pass a message to their
