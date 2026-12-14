@@ -29,8 +29,10 @@ dependency pinned in `Cargo.toml`.
 
 ## Using it
 
-Everyone chats with the bot in a DM. It asks for their real first name and
-registers them. Until the draw they can change name or leave by asking.
+Everyone chats with the bot in a DM. On someone's first message it looks up
+the name on their zink profile and registers them under it if it looks like a
+first name; otherwise (or if their device can't be reached to ask) it asks
+for their real first name. Until the draw they can change name or leave by asking.
 
 Commands (plain code, not the LLM):
 

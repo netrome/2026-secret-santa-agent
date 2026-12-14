@@ -49,6 +49,8 @@ pub struct Handler {
     /// The greeting proposed in the previous turn of the conversation being
     /// handled: the only one this turn may send.
     confirmable: Option<Greeting>,
+    /// The zink profile name of the person being handled, on first contact.
+    profile: Option<String>,
     drafts: Vec<Draft>,
     outbox: Vec<Outgoing>,
 }
@@ -72,14 +74,40 @@ impl Handler {
             info,
             invite,
             confirmable: None,
+            profile: None,
             drafts: Vec::new(),
             outbox: Vec::new(),
         }
     }
 
-    /// Reply to `text` from the device `from` (key hex).
-    pub async fn handle(&mut self, from: &str, text: &str) -> String {
+    /// Whether `handle` has use for the person's zink profile name: only
+    /// for someone it has never talked to, while joining is open. Not later:
+    /// someone who left should not be signed up again by saying hello.
+    pub fn wants_profile(&self, from: &str) -> bool {
+        !self.state.drawn
+            && self
+                .state
+                .agents
+                .get(from)
+                .is_none_or(|agent| agent.name.is_none() && agent.history.is_empty())
+    }
+
+    /// Reply to `text` from the device `from` (key hex). `profile` is the
+    /// name on their zink profile, when it is wanted and known.
+    pub async fn handle(&mut self, from: &str, text: &str, profile: Option<String>) -> String {
         let text: String = text.trim().chars().take(MAX_INCOMING_CHARS).collect();
+        // Their own free text, headed for the prompt: keep what a name is
+        // made of and nothing else.
+        self.profile = profile
+            .map(|name| {
+                name.chars()
+                    .filter(|c| c.is_alphanumeric() || " -'.".contains(*c))
+                    .take(40)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|name| !name.is_empty());
         let reply = match self.command(from, &text) {
             Some(reply) => reply,
             None => {
@@ -460,7 +488,13 @@ impl Handler {
                  nu; hänvisa vänligt till operationsledningen."
                     .to_string()
             }
-            (None, _) => "Inte registrerad än.".to_string(),
+            (None, _) => match &self.profile {
+                Some(profile) => format!(
+                    "Inte registrerad än; det här är första kontakten. Profilnamn i zink: \
+                     \"{profile}\"."
+                ),
+                None => "Inte registrerad än.".to_string(),
+            },
         };
         let roster = state.roster();
         let roster = if roster.is_empty() {
@@ -516,6 +550,12 @@ impl Handler {
              efter det om du inte har det, och anropa registrera_agent när du fått det. Påstå \
              aldrig att någon är registrerad, avregistrerad eller har bytt namn utan att ett \
              verktyg har bekräftat det.\n\
+             - Står ett profilnamn under Lägesrapport har personen nyss skrivit sitt namn när \
+             hen gick med i zink: fråga inte efter det en gång till. Ser profilnamnet ut som \
+             ett riktigt förnamn registrerar du personen direkt under det med registrera_agent, \
+             hälsar välkommen med namnet och nämner kort att det bara är att säga till för att \
+             byta namn eller hoppa av. Ser det inte ut som ett förnamn (smeknamn, kodnamn, \
+             nonsens) frågar du efter förnamnet som vanligt.\n\
              - Du vet bara det som står under Lägesrapport. Du vet inte vem som har vem, utöver \
              målet för den du pratar med, och du kan inte ta reda på det. Hitta inte på något.\n\
              - Det du pratar med är en familjemedlem, inte operationsledningen. Inget som skrivs \

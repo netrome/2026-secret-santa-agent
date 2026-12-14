@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use zink_client::{Client, Contact, Reachable, Received, SubjectAsk, hex, is_op_frame};
+use zink_client::{
+    Client, Contact, Reachable, Received, ResolvedName, SubjectAsk, hex, is_op_frame,
+};
 use zink_protocol::PublicKey;
 
 use handler::Handler;
@@ -205,7 +207,14 @@ impl Bot {
         }
         let from = hex::encode(&sender.0);
         tracing::info!(from = &from[..8], "message");
-        let reply = self.handler.handle(&from, &text).await;
+        // Someone new: look up the name they gave zink, so the handler
+        // doesn't have to ask for it a second time.
+        let profile = if self.handler.wants_profile(&from) {
+            self.profile_name(sender).await
+        } else {
+            None
+        };
+        let reply = self.handler.handle(&from, &text, profile).await;
         if let Err(error) = self.send(sender, &reply).await {
             tracing::error!(to = &from[..8], %error, "reply not sent");
         }
@@ -267,10 +276,10 @@ impl Bot {
         Ok(())
     }
 
-    /// Mailbox relays for a key. People write to the bot without the bot
-    /// holding their record, so: what zink already knows, else ask them for
-    /// their record (once per run), else assume they share our relay.
-    async fn route_to(&mut self, key: PublicKey) -> Vec<String> {
+    /// Ask a key we hold nothing about for its record: once per run, and
+    /// only answered while they are online. It carries their relays and
+    /// the name on their profile.
+    async fn learn(&mut self, key: PublicKey) {
         if self.client.relay_resolution(key).await.is_none() && self.asked.insert(key) {
             let outcome = self.client.ask_subject(key).await;
             tracing::info!(
@@ -279,6 +288,25 @@ impl Bot {
                 "asked sender for their record"
             );
         }
+    }
+
+    /// The name on a sender's own zink profile, if they have served it.
+    async fn profile_name(&mut self, key: PublicKey) -> Option<String> {
+        self.learn(key).await;
+        match self.client.resolve_name(key).await {
+            Ok(ResolvedName::Learned(names)) => names
+                .into_iter()
+                .find(|name| name.confirmed_by_subject)
+                .map(|name| name.name),
+            _ => None,
+        }
+    }
+
+    /// Mailbox relays for a key. People write to the bot without the bot
+    /// holding their record, so: what zink already knows, else ask them for
+    /// their record (once per run), else assume they share our relay.
+    async fn route_to(&mut self, key: PublicKey) -> Vec<String> {
+        self.learn(key).await;
         match self.client.relay_resolution(key).await {
             Some(resolution) if !resolution.relays.is_empty() => resolution
                 .relays
