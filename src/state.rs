@@ -38,6 +38,51 @@ pub struct Agent {
     /// dislikes, sizes). Shown to whoever gives to them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The language they last wrote in.
+    #[serde(default)]
+    pub lang: Lang,
+}
+
+/// A language the handler speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    #[default]
+    Sv,
+    En,
+}
+
+impl Lang {
+    /// The language `text` is written in, when it is clear enough to tell:
+    /// a count of everyday words, with å/ä/ö settling it for Swedish. A
+    /// name or a "ok" on its own says nothing.
+    pub fn detect(text: &str) -> Option<Self> {
+        const SV: &[&str] = &[
+            "och", "jag", "är", "det", "inte", "att", "en", "ett", "vad", "hej", "har", "vill",
+            "till", "på", "som", "du", "mig", "min", "mitt", "ja", "nej", "tack", "heter", "kan",
+            "med", "för", "vem", "hur", "när", "önskar", "hälsa", "skicka", "snälla",
+        ];
+        const EN: &[&str] = &[
+            "the", "is", "and", "you", "what", "my", "hi", "hello", "to", "of", "it", "do", "want",
+            "yes", "no", "thanks", "thank", "please", "name", "am", "who", "for", "with", "can",
+            "would", "like", "have", "send", "tell", "wish", "how", "when", "are", "this", "that",
+            "i'm",
+        ];
+        let lowered = text.to_lowercase();
+        let (mut sv, mut en) = (0, 0);
+        if lowered.contains(['å', 'ä', 'ö']) {
+            sv += 2;
+        }
+        for word in lowered.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+            sv += usize::from(SV.contains(&word));
+            en += usize::from(EN.contains(&word));
+        }
+        match sv.cmp(&en) {
+            std::cmp::Ordering::Greater => Some(Self::Sv),
+            std::cmp::Ordering::Less => Some(Self::En),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
 }
 
 /// A message one person sends another through the handler.
@@ -202,6 +247,20 @@ impl State {
             .collect()
     }
 
+    pub fn lang_of(&self, key: &str) -> Lang {
+        self.agents
+            .get(key)
+            .map(|agent| agent.lang)
+            .unwrap_or_default()
+    }
+
+    /// Note the language of something `key` wrote, if it can be told.
+    pub fn heard(&mut self, key: &str, text: &str) {
+        if let Some(lang) = Lang::detect(text) {
+            self.agents.entry(key.to_string()).or_default().lang = lang;
+        }
+    }
+
     pub fn notes_of(&self, key: &str) -> &[String] {
         self.agents
             .get(key)
@@ -315,6 +374,26 @@ mod tests {
             Some("ullstrumpor, storlek 43")
         );
         assert_eq!(state.notes_of("key0"), ["inte choklad"]);
+    }
+
+    #[test]
+    fn language_follows_what_people_write() {
+        assert_eq!(Lang::detect("Hej, jag heter Anna"), Some(Lang::Sv));
+        assert_eq!(Lang::detect("hej"), Some(Lang::Sv));
+        assert_eq!(Lang::detect("Hi! My name is Emma"), Some(Lang::En));
+        assert_eq!(Lang::detect("I'm Emma, what is this?"), Some(Lang::En));
+        assert_eq!(Lang::detect("yes"), Some(Lang::En));
+        assert_eq!(Lang::detect("Vad önskar sig mitt mål?"), Some(Lang::Sv));
+        assert_eq!(Lang::detect("Emma"), None);
+        assert_eq!(Lang::detect("ok"), None);
+
+        let mut state = joined(&["Anna"]);
+        assert_eq!(state.lang_of("key0"), Lang::Sv);
+        state.heard("key0", "hello there, who are you?");
+        state.heard("key0", "Emma");
+        assert_eq!(state.lang_of("key0"), Lang::En);
+        state.heard("key0", "nej tack");
+        assert_eq!(state.lang_of("key0"), Lang::Sv);
     }
 
     #[test]

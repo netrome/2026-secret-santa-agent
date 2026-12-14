@@ -1,7 +1,7 @@
 # Secret santa 2026: Operation Julklapp
 
 A [zink](../zink) chat bot that coordinates the family's secret santa. It plays
-a secret-agent handler ("Agent Lussekatt", in Swedish). Family members add it
+a secret-agent handler ("Agent Lussekatt", in Swedish or English). Family members add it
 as a contact and join by chatting; the organizer runs the draw; everyone gets
 their target by DM.
 
@@ -69,6 +69,15 @@ The bot rewords it in its own voice and delivers it as a DM.
   to the prompt and the sender.
 - Who gives to whom is looked up in code. The recipient's conversation never
   contains the sender's identity.
+
+### Languages
+
+The bot answers in Swedish or English, whichever the person last wrote in
+(a word count in `state.rs`, stored per person; Swedish until it can tell).
+The mission message goes out in that language too. A greeting between two
+people who use different languages is translated on delivery, outside the
+sender's chat: the sender's side never learns what language the other end
+speaks, since that alone could give a secret santa away.
 
 ## State
 

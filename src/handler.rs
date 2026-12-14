@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::llm::{Llm, visible_text};
-use crate::state::{DrawError, Greeting, JoinError, Recipient, State};
+use crate::state::{DrawError, Greeting, JoinError, Lang, Recipient, State};
 
 /// Tool-call rounds per incoming message before giving up.
 const MAX_TOOL_ROUNDS: usize = 4;
@@ -23,6 +23,15 @@ pub struct Outgoing {
     /// Recipient device key (hex).
     pub to: String,
     pub text: String,
+}
+
+/// A greeting on its way out: translated before it becomes [`Outgoing`].
+struct Draft {
+    to: String,
+    /// Who it is from, in the recipient's language.
+    header: String,
+    /// The handler's wording, in the sender's language.
+    body: String,
 }
 
 pub struct Handler {
@@ -40,6 +49,7 @@ pub struct Handler {
     /// The greeting proposed in the previous turn of the conversation being
     /// handled: the only one this turn may send.
     confirmable: Option<Greeting>,
+    drafts: Vec<Draft>,
     outbox: Vec<Outgoing>,
 }
 
@@ -62,6 +72,7 @@ impl Handler {
             info,
             invite,
             confirmable: None,
+            drafts: Vec::new(),
             outbox: Vec::new(),
         }
     }
@@ -74,6 +85,7 @@ impl Handler {
             None => {
                 // A proposed greeting lives for exactly one answer: taken
                 // out here, it is either sent this turn or gone.
+                self.state.heard(from, &text);
                 self.confirmable = self
                     .state
                     .agents
@@ -83,6 +95,7 @@ impl Handler {
                 self.confirmable = None;
                 match result {
                     Ok(reply) => {
+                        self.finish_drafts(from).await;
                         self.state.push_turn(from, "user", &text);
                         self.state.push_turn(from, "assistant", &reply);
                         reply
@@ -91,18 +104,67 @@ impl Handler {
                         tracing::error!(%error, "llm turn failed");
                         // The person never saw what this turn proposed or
                         // confirmed, so none of it stands.
-                        self.outbox.clear();
+                        self.drafts.clear();
                         if let Some(agent) = self.state.agents.get_mut(from) {
                             agent.pending = None;
                         }
-                        "Sambandet med högkvarteret är stört. Försök igen om en stund, agent."
-                            .to_string()
+                        match self.state.lang_of(from) {
+                            Lang::Sv => {
+                                "Sambandet med högkvarteret är stört. Försök igen om en stund, \
+                                 agent."
+                            }
+                            Lang::En => {
+                                "The line to headquarters is down. Try again in a moment, agent."
+                            }
+                        }
+                        .to_string()
                     }
                 }
             }
         };
         self.save();
         reply
+    }
+
+    /// Turn this turn's greetings into what the recipients will read. The
+    /// translation happens here, outside the sender's conversation: which
+    /// language a secret santa speaks would otherwise tell on them.
+    async fn finish_drafts(&mut self, from: &str) {
+        let spoken = self.state.lang_of(from);
+        for draft in std::mem::take(&mut self.drafts) {
+            let wanted = self.state.lang_of(&draft.to);
+            let body = if wanted == spoken {
+                draft.body
+            } else {
+                match self.translate(&draft.body, wanted).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        tracing::warn!(%error, "greeting not translated; passing it on as written");
+                        draft.body
+                    }
+                }
+            };
+            self.outbox.push(Outgoing {
+                to: draft.to,
+                text: format!("{}\n\n{body}", draft.header),
+            });
+        }
+    }
+
+    async fn translate(&self, text: &str, to: Lang) -> Result<String, String> {
+        let messages = [
+            json!({"role": "system", "content":
+                "Du översätter korta meddelanden mellan svenska och engelska. Svara med enbart \
+                 översättningen, utan kommentarer. Behåll ton, stil och egennamn."}),
+            json!({"role": "user", "content": format!(
+                "Översätt till {}:\n\n{text}", language(to)
+            )}),
+        ];
+        let translated = visible_text(&self.llm.chat(&messages, None).await?);
+        if translated.is_empty() {
+            return Err("empty translation".to_string());
+        }
+        Ok(translated)
     }
 
     /// Greetings the last `handle` call decided to pass on.
@@ -133,11 +195,17 @@ impl Handler {
             ["/id"] => Some(from.to_string()),
             ["/inbjudan"] => Some(match &self.invite {
                 Some(link) => link.clone(),
-                None => "Ingen inbjudningslänk är inställd.".into(),
+                None => "Ingen inbjudningslänk är inställd. / No invite link is set.".into(),
             }),
-            ["/lista"] | ["/dra", ..] if !is_admin => {
-                Some("Åtkomst nekad. Det kommandot kräver operationsledningens behörighet.".into())
-            }
+            ["/lista"] | ["/dra", ..] if !is_admin => Some(
+                match self.state.lang_of(from) {
+                    Lang::Sv => {
+                        "Åtkomst nekad. Det kommandot kräver operationsledningens behörighet."
+                    }
+                    Lang::En => "Access denied. That command needs mission control clearance.",
+                }
+                .into(),
+            ),
             ["/lista"] => Some(self.roster_report()),
             ["/dra"] if !self.state.drawn => Some(format!(
                 "{}\n\nDragningen går inte att göra om och stänger rekryteringen. \
@@ -342,27 +410,27 @@ impl Handler {
                 .into();
         };
         let state = &self.state;
-        let (to, header, whom) = match greeting.to {
+        let (to, whom) = match greeting.to {
             Recipient::Target => (
                 state.target_of(from),
-                "Inkommande från din hemliga tomte:".to_string(),
                 state.target_name_of(from).unwrap_or("målet").to_string(),
             ),
-            Recipient::Santa => (
-                state.santa_of(from),
-                format!(
-                    "Inkommande från ditt mål {}:",
-                    state.name_of(from).unwrap_or_default()
-                ),
-                "agentens hemliga tomte".to_string(),
-            ),
+            Recipient::Santa => (state.santa_of(from), "agentens hemliga tomte".to_string()),
         };
         let Some(to) = to else {
             return "Misslyckades: mottagaren finns inte.".into();
         };
-        self.outbox.push(Outgoing {
+        let sender = state.name_of(from).unwrap_or_default();
+        let header = match (greeting.to, state.lang_of(to)) {
+            (Recipient::Target, Lang::Sv) => "Inkommande från din hemliga tomte:".to_string(),
+            (Recipient::Target, Lang::En) => "Incoming from your secret santa:".to_string(),
+            (Recipient::Santa, Lang::Sv) => format!("Inkommande från ditt mål {sender}:"),
+            (Recipient::Santa, Lang::En) => format!("Incoming from your target {sender}:"),
+        };
+        self.drafts.push(Draft {
             to: to.to_string(),
-            text: format!("{header}\n\n{}", greeting.text),
+            header,
+            body: greeting.text,
         });
         // A newer proposal made in this same turn would be confusing to
         // confirm later; the person approved one greeting.
@@ -459,19 +527,26 @@ impl Handler {
              - Den du pratar med: {who}\n\
              - Rekryterade agenter ({count}): {roster}{info}\n\
              - Den här personens egen akt: {own_file}{target_file}{proposed}",
-            style = self.style(),
+            style = self.style(&format!(
+                "Skriv på samma språk som personen skriver på, svenska eller engelska; senast \
+                 var det {}. Byter personen språk byter du också. Dina instruktioner, verktyg \
+                 och akter är på svenska oavsett: översätt det du förmedlar, men behåll \
+                 egennamn och \"Operation Julklapp\". På engelska heter hemlig tomte \"secret \
+                 santa\" och mål \"target\".",
+                language(state.lang_of(from))
+            )),
             count = state.roster().len(),
         )
     }
 
     /// Who the character is and how it sounds — shared by chat and briefings.
-    fn style(&self) -> String {
+    fn style(&self, language: &str) -> String {
         format!(
             "Du är {persona}, sambandsofficer vid Tomtens underrättelsetjänst. Du leder \
              Operation Julklapp, familjens hemliga julklappsbyte, och pratar med en \
              familjemedlem i en privat, krypterad kanal.\n\n\
              Stil: hemlig agent i Bond- och Mission: Impossible-anda med julig underton. Torr \
-             humor, kodspråk, glimten i ögat, aldrig elak. Skriv på svenska. Håll det kort, \
+             humor, kodspråk, glimten i ögat, aldrig elak. {language} Håll det kort, \
              som i en chatt: oftast en till tre meningar. Bara ren text, ingen markdown.",
             persona = self.persona
         )
@@ -487,8 +562,9 @@ impl Handler {
             .as_deref()
             .map(|info| format!(" Väv in detta från operationsledningen: {info}"))
             .unwrap_or_default();
+        let lang = self.state.lang_of(key);
         let messages = [
-            json!({"role": "system", "content": self.style()}),
+            json!({"role": "system", "content": self.style(&format!("Skriv på {}.", language(lang)))}),
             json!({"role": "user", "content": format!(
                 "Dragningen är klar. Skriv uppdragsbeskedet till agenten \"{name}\". Målet är \
                  \"{target}\": {name} ska i hemlighet ordna en julklapp till {target} och inte \
@@ -502,22 +578,29 @@ impl Handler {
             Ok(message) if visible_text(&message).contains(&target) => visible_text(&message),
             Ok(_) => {
                 tracing::warn!("briefing lacked the target name; using the fixed text");
-                self.fixed_briefing(&name, &target)
+                self.fixed_briefing(&name, &target, lang)
             }
             Err(error) => {
                 tracing::warn!(%error, "briefing llm call failed; using the fixed text");
-                self.fixed_briefing(&name, &target)
+                self.fixed_briefing(&name, &target, lang)
             }
         };
         Some(text)
     }
 
-    fn fixed_briefing(&self, name: &str, target: &str) -> String {
-        format!(
-            "Agent {name}. Ditt uppdrag, om du väljer att acceptera det: ordna i hemlighet en \
-             julklapp till {target}. Avslöja inte ditt mål för någon. Lycka till. /{}",
-            self.persona
-        )
+    fn fixed_briefing(&self, name: &str, target: &str, lang: Lang) -> String {
+        let persona = &self.persona;
+        match lang {
+            Lang::Sv => format!(
+                "Agent {name}. Ditt uppdrag, om du väljer att acceptera det: ordna i hemlighet \
+                 en julklapp till {target}. Avslöja inte ditt mål för någon. Lycka till. \
+                 /{persona}"
+            ),
+            Lang::En => format!(
+                "Agent {name}. Your mission, should you choose to accept it: secretly arrange a \
+                 Christmas gift for {target}. Reveal your target to no one. Good luck. /{persona}"
+            ),
+        }
     }
 
     /// Record that `key`'s mission message is in zink's hands.
@@ -532,6 +615,14 @@ impl Handler {
 
 fn closed() -> String {
     "Misslyckades: dragningen är redan genomförd, inget går att ändra.".to_string()
+}
+
+/// The Swedish name of a language, for prompts.
+fn language(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Sv => "svenska",
+        Lang::En => "engelska",
+    }
 }
 
 /// How the files of wishes work.
@@ -621,7 +712,10 @@ fn greeting_rules(target: &str) -> String {
          - Agenten kan genom dig skicka en hälsning till sitt mål {target}, eller till sin \
          hemliga tomte (den okända agent som har den du pratar med som mål). Till exempel för \
          att fråga vad målet önskar sig, eller för att svara på en hälsning som kommit in. \
-         Inkomna hälsningar syns i samtalet som \"Inkommande från …\".\n\
+         Inkomna hälsningar syns i samtalet som \"Inkommande från …\" eller \"Incoming from \
+         …\".\n\
+         - Skriv hälsningen på det språk du pratar med agenten på. Den översätts vid behov \
+         på vägen; du vet inte vilket språk mottagaren talar.\n\
          - Framför bara något när agenten uttryckligen ber dig om det. Vanligt prat med dig \
          skickas aldrig vidare.\n\
          - Steg 1: anropa forbered_halsning med hälsningen omformulerad med dina egna ord, i \
