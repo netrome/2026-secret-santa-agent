@@ -18,6 +18,25 @@ const MAX_TOOL_ROUNDS: usize = 4;
 const MAX_INCOMING_CHARS: usize = 2000;
 const MAX_GREETING_CHARS: usize = 1000;
 
+/// Stands in for the person's message when the handler writes first.
+const FIRST_CONTACT: &str = "(Systemnotis, inte skriven av personen: personen har precis lagt \
+     till dig i zink och har inte skrivit något än. Ta första kontakten: hälsa välkommen till \
+     Operation Julklapp och följ reglerna för profilnamn. Du vet inte än vilket språk personen \
+     talar: skriv på svenska och avsluta med en kort rad på engelska om att du också talar \
+     engelska.)";
+
+/// A profile name is the person's own free text, headed for the prompt:
+/// keep what a name is made of and nothing else.
+fn clean_profile(name: String) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " -'.".contains(*c))
+        .take(40)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// A message the handler owes someone other than the person it is replying to.
 pub struct Outgoing {
     /// Recipient device key (hex).
@@ -92,22 +111,33 @@ impl Handler {
                 .is_none_or(|agent| agent.name.is_none() && agent.history.is_empty())
     }
 
+    /// The first word to someone who has added the bot and not written yet
+    /// (see [`Self::wants_profile`]). `None` if the LLM failed; nothing is
+    /// recorded then, so it can be tried again.
+    pub async fn welcome(&mut self, from: &str, profile: Option<String>) -> Option<String> {
+        self.profile = profile.and_then(clean_profile);
+        self.confirmable = None;
+        match self.converse(from, FIRST_CONTACT).await {
+            Ok(reply) => {
+                // Kept as a turn so the conversation still opens with a
+                // user message, which some chat templates insist on.
+                self.state.push_turn(from, "user", FIRST_CONTACT);
+                self.state.push_turn(from, "assistant", &reply);
+                self.save();
+                Some(reply)
+            }
+            Err(error) => {
+                tracing::error!(%error, "welcome llm turn failed");
+                None
+            }
+        }
+    }
+
     /// Reply to `text` from the device `from` (key hex). `profile` is the
     /// name on their zink profile, when it is wanted and known.
     pub async fn handle(&mut self, from: &str, text: &str, profile: Option<String>) -> String {
         let text: String = text.trim().chars().take(MAX_INCOMING_CHARS).collect();
-        // Their own free text, headed for the prompt: keep what a name is
-        // made of and nothing else.
-        self.profile = profile
-            .map(|name| {
-                name.chars()
-                    .filter(|c| c.is_alphanumeric() || " -'.".contains(*c))
-                    .take(40)
-                    .collect::<String>()
-                    .trim()
-                    .to_string()
-            })
-            .filter(|name| !name.is_empty());
+        self.profile = profile.and_then(clean_profile);
         let reply = match self.command(from, &text) {
             Some(reply) => reply,
             None => {

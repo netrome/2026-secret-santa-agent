@@ -6,8 +6,8 @@ edition = "2024"
 [dependencies]
 # Pinned so the repo builds on its own (nix, CI). To hack on both at once,
 # point these at a checkout: `path = "../zink/crates/zink-client"`.
-zink-client = { git = "https://github.com/netrome/zink", rev = "d9a9c2c217ac579a153a3a7a55b9ab26bb181448" }
-zink-protocol = { git = "https://github.com/netrome/zink", rev = "d9a9c2c217ac579a153a3a7a55b9ab26bb181448" }
+zink-client = { git = "https://github.com/netrome/zink", rev = "5cf5f5fb6f8688ac844e43952a15852c133a934b" }
+zink-protocol = { git = "https://github.com/netrome/zink", rev = "5cf5f5fb6f8688ac844e43952a15852c133a934b" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # rustls with the ring provider (installed in main): iroh already brings ring,
 # and this keeps aws-lc and its C build out of the tree.

@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use zink_client::{
-    Client, Contact, Reachable, Received, ResolvedName, SubjectAsk, hex, is_op_frame,
+    Client, Contact, PresenceEvent, Reachable, Received, ResolvedName, SubjectAsk, hex, is_op_frame,
 };
-use zink_protocol::PublicKey;
+use zink_protocol::{PublicKey, RelayEntry};
 
 use handler::Handler;
 use llm::Llm;
@@ -112,16 +112,27 @@ async fn run() -> Result<(), String> {
     }
     let invite = print_invite(&client, config.web_app.as_deref()).await?;
 
-    // Both arrival paths feed one queue; one worker answers in order.
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<Received>>();
+    // Everything that arrives feeds one queue; one worker answers in order.
+    let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
     {
         let (tx, healer) = (tx.clone(), client.clone());
         client.on_direct_delivery(move |messages| {
             let (tx, healer) = (tx.clone(), healer.clone());
             tokio::spawn(async move {
                 healer.after_direct(&messages).await;
-                let _ = tx.send(messages);
+                let _ = tx.send(Event::Messages(messages));
             });
+        });
+    }
+    {
+        // The bot holds no contacts, so everyone's app is a stranger to it:
+        // a "here" from one is how it notices someone who just added it.
+        // It never states presence itself (no `set_foreground`).
+        let tx = tx.clone();
+        client.on_presence(move |event| {
+            if let PresenceEvent::Stranger(key) = event {
+                let _ = tx.send(Event::Here(key));
+            }
         });
     }
     for relay in relays.clone() {
@@ -129,7 +140,7 @@ async fn run() -> Result<(), String> {
         tokio::spawn(async move {
             client
                 .subscribe(&relay, |messages| {
-                    let _ = tx.send(messages);
+                    let _ = tx.send(Event::Messages(messages));
                 })
                 .await;
         });
@@ -154,12 +165,18 @@ async fn run() -> Result<(), String> {
         fallback_relays: relays,
         asked: HashSet::new(),
         seen: HashSet::new(),
+        welcomed: HashSet::new(),
     };
     // A draw whose messages didn't all go out before a restart.
     bot.send_briefings().await;
-    while let Some(batch) = rx.recv().await {
-        for message in batch {
-            bot.on_message(message).await;
+    while let Some(event) = rx.recv().await {
+        match event {
+            Event::Messages(batch) => {
+                for message in batch {
+                    bot.on_message(message).await;
+                }
+            }
+            Event::Here(key) => bot.on_here(key).await,
         }
     }
     Ok(())
@@ -177,16 +194,25 @@ fn api_key(env: &impl Fn(&str) -> Result<String, String>) -> Result<String, Stri
     }
 }
 
+enum Event {
+    Messages(Vec<Received>),
+    /// A key that is no contact of ours said it is online.
+    Here(PublicKey),
+}
+
 struct Bot {
     handler: Handler,
     client: Arc<Client>,
     me: PublicKey,
     /// Where to deposit for someone whose own relays can't be learned.
-    fallback_relays: Vec<String>,
+    fallback_relays: Vec<RelayEntry>,
     /// Keys already asked for their record this run.
     asked: HashSet<PublicKey>,
     /// Envelope ids already handled (the same message can arrive twice).
     seen: HashSet<[u8; 32]>,
+    /// Keys a welcome was attempted for this run. Everyone's app pings
+    /// twice a minute; one attempt per run is enough.
+    welcomed: HashSet<PublicKey>,
 }
 
 impl Bot {
@@ -234,6 +260,23 @@ impl Bot {
             }
         }
         self.send_briefings().await;
+    }
+
+    /// Someone's app said "here". If the handler has never talked to them
+    /// and joining is open, they have just added the bot: write first.
+    async fn on_here(&mut self, key: PublicKey) {
+        let from = hex::encode(&key.0);
+        if !self.handler.wants_profile(&from) || !self.welcomed.insert(key) {
+            return;
+        }
+        tracing::info!(from = &from[..8], "newcomer online");
+        let profile = self.profile_name(key).await;
+        let Some(welcome) = self.handler.welcome(&from, profile).await else {
+            return;
+        };
+        if let Err(error) = self.send(key, &welcome).await {
+            tracing::error!(to = &from[..8], %error, "welcome not sent");
+        }
     }
 
     /// Send every mission message the draw still owes.
@@ -305,14 +348,10 @@ impl Bot {
     /// Mailbox relays for a key. People write to the bot without the bot
     /// holding their record, so: what zink already knows, else ask them for
     /// their record (once per run), else assume they share our relay.
-    async fn route_to(&mut self, key: PublicKey) -> Vec<String> {
+    async fn route_to(&mut self, key: PublicKey) -> Vec<RelayEntry> {
         self.learn(key).await;
         match self.client.relay_resolution(key).await {
-            Some(resolution) if !resolution.relays.is_empty() => resolution
-                .relays
-                .into_iter()
-                .map(|entry| entry.mailbox)
-                .collect(),
+            Some(resolution) if !resolution.relays.is_empty() => resolution.relays,
             _ => self.fallback_relays.clone(),
         }
     }
